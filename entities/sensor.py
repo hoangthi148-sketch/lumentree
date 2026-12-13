@@ -1,7 +1,9 @@
 """Sensor entities for Lumentree integration."""
 
 import logging
+import time
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -26,6 +28,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, generate_entity_id
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
@@ -865,6 +868,9 @@ async def async_setup_entry(
 
     entities_to_add: list[SensorEntity] = []
 
+    watchdog = LiveStaleWatchdog()
+    entry.async_on_unload(watchdog.start(hass))
+
     for description in REALTIME_SENSOR_DESCRIPTIONS:
         if description.key == KEY_BATTERY_CELL_INFO:
             entities_to_add.append(
@@ -872,10 +878,14 @@ async def async_setup_entry(
             )
         elif description.key == KEY_TOTAL_LOAD_POWER:
             entities_to_add.append(
-                LumentreeTotalLoadPowerSensor(hass, entry, device_info, description, {})
+                LumentreeTotalLoadPowerSensor(
+                    hass, entry, device_info, description, {}, watchdog
+                )
             )
         else:
-            entities_to_add.append(LumentreeMqttSensor(hass, entry, device_info, description, {}))
+            entities_to_add.append(
+                LumentreeMqttSensor(hass, entry, device_info, description, {}, watchdog)
+            )
 
     _LOGGER.info(f"Adding {len(REALTIME_SENSOR_DESCRIPTIONS)} real-time sensors for {device_sn}")
 
@@ -921,6 +931,88 @@ async def async_setup_entry(
         _LOGGER.warning(f"No sensors added for {device_sn}")
 
 
+# Live "flow" readings that are meaningless once the inverter stops reporting
+# (e.g. its wifi is switched off).  If NO MQTT sensor changes for
+# STALE_ZERO_SECONDS, these fall to 0 instead of freezing on the last frame.
+# Every MQTT value counts as a change (SOC, voltages, status, ...), but only the
+# flow readings below are zeroed; SOC / temperature / settings keep their last
+# value.  Statistics sensors fed by the vendor API are not involved at all.
+# The raw hex dump and the battery-cell sensor are not used to detect changes.
+STALE_ZERO_SECONDS = 30.0
+STALE_CHECK_SECONDS = 5
+ZERO_WHEN_STALE_KEYS: frozenset[str] = frozenset(
+    {
+        KEY_PV_POWER,
+        KEY_PV1_POWER,
+        KEY_PV2_POWER,
+        KEY_PV1_VOLTAGE,
+        KEY_PV2_VOLTAGE,
+        KEY_BATTERY_POWER,
+        KEY_BATTERY_CURRENT,
+        KEY_GRID_POWER,
+        KEY_LOAD_POWER,
+        KEY_AC_OUT_POWER,
+        KEY_AC_OUT_VA,
+        KEY_AC_OUT_VOLTAGE,
+        KEY_AC_OUT_CURRENT,
+        KEY_AC_OUT_FREQ,
+        KEY_AC_IN_POWER,
+        KEY_AC_IN_VOLTAGE,
+        KEY_AC_IN_CURRENT,
+        KEY_AC_IN_FREQ,
+        KEY_GRID_VOLTAGE,
+        KEY_GEN_INV_POWER,
+    }
+)
+
+
+class LiveStaleWatchdog:
+    """Zero the live readings when none of them has changed for a while.
+
+    Shared by all realtime entities of one device.  Entities call
+    ``note_change`` whenever a live value differs from the previous frame; a
+    periodic check flips to "stale" once nothing changed for ``timeout``
+    seconds and every registered entity drops to 0.  The first real change
+    afterwards brings every entity back to its last received value.
+    """
+
+    def __init__(self, timeout: float = STALE_ZERO_SECONDS) -> None:
+        self._timeout = timeout
+        self._last_change = time.monotonic()
+        self._stale = False
+        self._entities: list[Any] = []
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
+
+    def register(self, entity: Any) -> None:
+        self._entities.append(entity)
+
+    def note_change(self) -> None:
+        self._last_change = time.monotonic()
+        if self._stale:
+            self._stale = False
+            _LOGGER.info("Live data changing again; leaving stale (zeroed) state")
+            for entity in self._entities:
+                entity.show_live()
+
+    @callback
+    def _check(self, _now: Any = None) -> None:
+        if self._stale or time.monotonic() - self._last_change < self._timeout:
+            return
+        self._stale = True
+        _LOGGER.info("No live value changed for %ss; zeroing live readings", self._timeout)
+        for entity in self._entities:
+            entity.show_zero()
+
+    def start(self, hass: HomeAssistant) -> Callable[[], None]:
+        """Start the periodic check; returns the unsubscribe callable."""
+        return async_track_time_interval(
+            hass, self._check, timedelta(seconds=STALE_CHECK_SECONDS)
+        )
+
+
 class LumentreeMqttSensor(SensorEntity, RestoreEntity):
     """MQTT sensor entity."""
 
@@ -934,9 +1026,21 @@ class LumentreeMqttSensor(SensorEntity, RestoreEntity):
         device_info: DeviceInfo,
         description: SensorEntityDescription,
         initial_data: dict[str, Any],
+        watchdog: LiveStaleWatchdog | None = None,
     ) -> None:
         """Initialize MQTT sensor."""
         self.hass = hass
+        self._watchdog = watchdog
+        # Any MQTT value counts as "data is changing" ...
+        self._watched = watchdog is not None and description.key not in (
+            KEY_LAST_RAW_MQTT,
+            KEY_BATTERY_CELL_INFO,
+        )
+        # ... but only the live flow readings are zeroed when it stops.
+        self._zeroable = watchdog is not None and description.key in ZERO_WHEN_STALE_KEYS
+        self._last_rx: Any = None  # last value received from the inverter
+        if self._zeroable:
+            self._watchdog.register(self)
         self.entity_description = description
         self._device_sn = entry.data[CONF_DEVICE_SN]
         self._attr_unique_id = f"{self._device_sn}_{description.key}"
@@ -992,6 +1096,14 @@ class LumentreeMqttSensor(SensorEntity, RestoreEntity):
         key = self.entity_description.key
         if key == KEY_BATTERY_CELL_INFO:
             return
+        if self._watched and key in data:
+            received = self._process_value(data[key])
+            changed = received != self._last_rx
+            self._last_rx = received
+            if changed:
+                self._watchdog.note_change()
+            elif self._zeroable and self._watchdog.stale:
+                return  # still frozen: stay at 0 until something really changes
         if key in data:
             new_value = self._process_value(data[key])
             if self._attr_native_value != new_value:
@@ -999,6 +1111,20 @@ class LumentreeMqttSensor(SensorEntity, RestoreEntity):
                 self.async_write_ha_state()
                 if _LOGGER.isEnabledFor(logging.DEBUG):
                     _LOGGER.debug("Update MQTT sensor %s: %s", self.entity_id, new_value)
+
+    @callback
+    def show_zero(self) -> None:
+        """Watchdog: no live change for a while, show 0."""
+        if self._attr_native_value != 0:
+            self._attr_native_value = 0.0
+            self.async_write_ha_state()
+
+    @callback
+    def show_live(self) -> None:
+        """Watchdog: data is changing again, show the last received value."""
+        if self._last_rx is not None and self._attr_native_value != self._last_rx:
+            self._attr_native_value = self._last_rx
+            self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         """Register dispatcher connection and restore state."""
@@ -1009,6 +1135,9 @@ class LumentreeMqttSensor(SensorEntity, RestoreEntity):
                 self._attr_native_value = self._process_value(last_state.state)
             except (ValueError, TypeError):
                 pass
+            if self._zeroable:
+                # A restored live reading is stale until the first MQTT frame arrives.
+                self._attr_native_value = 0.0
         signal = SIGNAL_UPDATE_FORMAT.format(device_sn=self._device_sn)
         self._remove_dispatcher = async_dispatcher_connect(self.hass, signal, self._handle_update)
         if _LOGGER.isEnabledFor(logging.DEBUG):
@@ -1271,9 +1400,13 @@ class LumentreeTotalLoadPowerSensor(SensorEntity, RestoreEntity):
         device_info: DeviceInfo,
         description: SensorEntityDescription,
         initial_data: dict[str, Any],
+        watchdog: LiveStaleWatchdog | None = None,
     ) -> None:
         """Initialize total load power sensor."""
         self.hass = hass
+        self._watchdog = watchdog
+        if watchdog is not None:
+            watchdog.register(self)
         self.entity_description = description
         self._device_sn = entry.data[CONF_DEVICE_SN]
         self._attr_unique_id = f"{self._device_sn}_{description.key}"
@@ -1337,6 +1470,8 @@ class LumentreeTotalLoadPowerSensor(SensorEntity, RestoreEntity):
                 updated = True
 
         # Recalculate and update state
+        if updated and self._watchdog is not None and self._watchdog.stale:
+            return  # frozen at 0; show_live() recalculates once data changes again
         if updated:
             old_value = self._attr_native_value
             self._calculate_total_load_power()
@@ -1351,6 +1486,21 @@ class LumentreeTotalLoadPowerSensor(SensorEntity, RestoreEntity):
                         self._attr_native_value,
                     )
 
+    @callback
+    def show_zero(self) -> None:
+        """Watchdog: no live change for a while, show 0."""
+        if self._attr_native_value != 0:
+            self._attr_native_value = 0.0
+            self.async_write_ha_state()
+
+    @callback
+    def show_live(self) -> None:
+        """Watchdog: data is changing again, recompute from the latest components."""
+        old_value = self._attr_native_value
+        self._calculate_total_load_power()
+        if self._attr_native_value != old_value:
+            self.async_write_ha_state()
+
     async def async_added_to_hass(self) -> None:
         """Register MQTT dispatcher connection and restore state."""
         await super().async_added_to_hass()
@@ -1360,6 +1510,8 @@ class LumentreeTotalLoadPowerSensor(SensorEntity, RestoreEntity):
                 self._attr_native_value = float(last_state.state)
             except (ValueError, TypeError):
                 pass
+            if self._watchdog is not None:
+                self._attr_native_value = 0.0
         signal = SIGNAL_UPDATE_FORMAT.format(device_sn=self._device_sn)
         self._remove_dispatcher = async_dispatcher_connect(self.hass, signal, self._handle_update)
         if _LOGGER.isEnabledFor(logging.DEBUG):
